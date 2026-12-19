@@ -206,7 +206,8 @@ struct Router2
         }
     }
 
-#ifdef ARCH_HIMBAECHEL
+#if defined(ARCH_HIMBAECHEL) || defined(ARCH_ECP5)
+    // Flat (tile offset + per-tile wire index) lookup, avoiding a hash lookup in the A* inner loop
     static constexpr uint32_t invalid_index = std::numeric_limits<uint32_t>::max();
     std::vector<uint32_t> tile_offset;
     std::vector<uint32_t> tile_wire_index;
@@ -217,8 +218,10 @@ struct Router2
 
     inline uint32_t wire_index(WireId w)
     {
-#ifdef ARCH_HIMBAECHEL
+#if defined(ARCH_HIMBAECHEL)
         return tile_wire_index[tile_offset[w.tile] + w.index];
+#elif defined(ARCH_ECP5)
+        return tile_wire_index[tile_offset[ctx->tile_index(w)] + w.index];
 #else
         return wire_to_idx.at(w);
 #endif
@@ -238,6 +241,14 @@ struct Router2
             tile_offset[tile] = tile_wire_index.size();
             auto &tile_data = chip_tile_info(ctx->chip_info, tile);
             tile_wire_index.resize(tile_wire_index.size() + tile_data.wires.size(), invalid_index);
+        }
+#elif defined(ARCH_ECP5)
+        uint32_t num_tiles = uint32_t(ctx->chip_info->width) * uint32_t(ctx->chip_info->height);
+        tile_offset.resize(num_tiles);
+        for (uint32_t tile = 0; tile < num_tiles; tile++) {
+            tile_offset[tile] = tile_wire_index.size();
+            auto &loc = ctx->chip_info->locations[ctx->chip_info->location_type[tile]];
+            tile_wire_index.resize(tile_wire_index.size() + loc.wire_data.size(), invalid_index);
         }
 #endif
 
@@ -263,8 +274,10 @@ struct Router2
             pwd.x = (wire_loc.x0 + wire_loc.x1) / 2;
             pwd.y = (wire_loc.y0 + wire_loc.y1) / 2;
 
-#ifdef ARCH_HIMBAECHEL
+#if defined(ARCH_HIMBAECHEL)
             tile_wire_index[tile_offset[wire.tile] + wire.index] = uint32_t(flat_wires.size());
+#elif defined(ARCH_ECP5)
+            tile_wire_index[tile_offset[ctx->tile_index(wire)] + wire.index] = uint32_t(flat_wires.size());
 #else
             wire_to_idx[wire] = int(flat_wires.size());
 #endif
