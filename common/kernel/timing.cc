@@ -67,12 +67,56 @@ void TimingAnalyser::setup(bool update_net_timings, bool update_histogram, bool 
     topo_sort();
     setup_port_domains();
     identify_related_domains();
+    build_flat_graph();
     run(true, update_net_timings, update_histogram, update_crit_paths);
+}
+
+void TimingAnalyser::build_flat_graph()
+{
+    const int n = int(topological_order.size());
+    dict<CellPortKey, int> index;
+    topo_ports.clear();
+    topo_ports.reserve(n);
+    for (int i = 0; i < n; i++) {
+        index[topological_order.at(i)] = i;
+        topo_ports.push_back(&ports.at(topological_order.at(i)));
+    }
+    fwd_start.assign(1, 0);
+    bwd_start.assign(1, 0);
+    fwd_edges.clear();
+    bwd_edges.clear();
+    for (int i = 0; i < n; i++) {
+        const CellPortKey &p = topological_order.at(i);
+        const PerPort &pd = *topo_ports.at(i);
+        if (pd.type == PORT_OUT) {
+            // forward: through the net to its users; backward: through the cell to its inputs
+            const NetInfo *net = port_info(p).net;
+            if (net != nullptr)
+                for (auto &usr : net->users)
+                    fwd_edges.push_back(FlatEdge{index.at(CellPortKey(usr)), nullptr});
+            for (auto &fanin : pd.cell_arcs)
+                if (fanin.type == CellArc::COMBINATIONAL)
+                    bwd_edges.push_back(FlatEdge{index.at(CellPortKey(p.cell, fanin.other_port)), &fanin});
+        } else if (pd.type == PORT_IN) {
+            // forward: through the cell to its outputs; backward: through the net to its driver
+            for (auto &fanout : pd.cell_arcs)
+                if (fanout.type == CellArc::COMBINATIONAL)
+                    fwd_edges.push_back(FlatEdge{index.at(CellPortKey(p.cell, fanout.other_port)), &fanout});
+            const NetInfo *net = port_info(p).net;
+            if (net != nullptr && net->driver.cell != nullptr)
+                bwd_edges.push_back(FlatEdge{index.at(CellPortKey(net->driver)), nullptr});
+        }
+        fwd_start.push_back(int(fwd_edges.size()));
+        bwd_start.push_back(int(bwd_edges.size()));
+    }
+    flat_owner = this;
 }
 
 void TimingAnalyser::run(bool update_route_delays, bool update_net_timings, bool update_histogram,
                          bool update_crit_paths)
 {
+    if (flat_owner != this)
+        build_flat_graph();
     reset_times();
     if (update_route_delays)
         get_route_delays();
@@ -530,7 +574,7 @@ void TimingAnalyser::reset_times()
     static const auto init_delay =
             DelayPair(std::numeric_limits<delay_t>::max(), std::numeric_limits<delay_t>::lowest());
     for_each_index(topological_order.size(), [&](size_t i) {
-        auto &pd = ports.at(topological_order[i]);
+        auto &pd = *topo_ports[i];
         auto do_reset = [&](dict<domain_id_t, ArrivReqTime> &times) {
             for (auto &t : times) {
                 t.second.value = init_delay;
@@ -556,7 +600,13 @@ void TimingAnalyser::reset_times()
 void TimingAnalyser::set_arrival_time(CellPortKey target, domain_id_t domain, DelayPair arrival, int path_length,
                                       CellPortKey prev)
 {
-    auto &arr = ports.at(target).arrival.at(domain);
+    set_arrival_time(ports.at(target), domain, arrival, path_length, prev);
+}
+
+void TimingAnalyser::set_arrival_time(PerPort &target, domain_id_t domain, DelayPair arrival, int path_length,
+                                      CellPortKey prev)
+{
+    auto &arr = target.arrival.at(domain);
     if (arrival.max_delay > arr.value.max_delay) {
         arr.value.max_delay = arrival.max_delay;
         arr.bwd_max = prev;
@@ -571,7 +621,13 @@ void TimingAnalyser::set_arrival_time(CellPortKey target, domain_id_t domain, De
 void TimingAnalyser::set_required_time(CellPortKey target, domain_id_t domain, DelayPair required, int path_length,
                                        CellPortKey prev)
 {
-    auto &req = ports.at(target).required.at(domain);
+    set_required_time(ports.at(target), domain, required, path_length, prev);
+}
+
+void TimingAnalyser::set_required_time(PerPort &target, domain_id_t domain, DelayPair required, int path_length,
+                                       CellPortKey prev)
+{
+    auto &req = target.required.at(domain);
     if (required.min_delay < req.value.min_delay) {
         req.value.min_delay = required.min_delay;
         req.bwd_min = prev;
@@ -610,27 +666,20 @@ void TimingAnalyser::walk_forward()
         }
     }
     // Walk forward in topological order
-    for (auto p : topological_order) {
-        auto &pd = ports.at(p);
+    for (size_t i = 0; i < topo_ports.size(); i++) {
+        const CellPortKey &p = topological_order[i];
+        auto &pd = *topo_ports[i];
         for (auto &arr : pd.arrival) {
-            if (pd.type == PORT_OUT) {
-                // Output port: propagate delay through net, adding route delay
-                NetInfo *net = port_info(p).net;
-                if (net != nullptr)
-                    for (auto &usr : net->users) {
-                        CellPortKey usr_key(usr);
-                        auto &usr_pd = ports.at(usr_key);
-                        auto next_arr = arr.second.value + usr_pd.route_delay;
-                        set_arrival_time(usr_key, arr.first, next_arr, arr.second.path_length, p);
-                    }
-            } else if (pd.type == PORT_IN) {
-                // Input port; propagate delay through cell, adding combinational delay
-                for (auto &fanout : pd.cell_arcs) {
-                    if (fanout.type != CellArc::COMBINATIONAL)
-                        continue;
-
-                    auto next_arr = arr.second.value + fanout.value.delayPair();
-                    set_arrival_time(CellPortKey(p.cell, fanout.other_port), arr.first, next_arr,
+            for (int e = fwd_start[i]; e < fwd_start[i + 1]; e++) {
+                const FlatEdge &fe = fwd_edges[e];
+                auto &next_pd = *topo_ports[fe.other];
+                if (fe.arc == nullptr) {
+                    // Output port: propagate delay through net, adding route delay
+                    set_arrival_time(next_pd, arr.first, arr.second.value + next_pd.route_delay,
+                                     arr.second.path_length, p);
+                } else {
+                    // Input port; propagate delay through cell, adding combinational delay
+                    set_arrival_time(next_pd, arr.first, arr.second.value + fe.arc->value.delayPair(),
                                      arr.second.path_length + 1, p);
                 }
             }
@@ -669,24 +718,21 @@ void TimingAnalyser::walk_backward()
         }
     }
     // Walk backwards in topological order
-    for (auto p : reversed_range(topological_order)) {
-        auto &pd = ports.at(p);
+    for (size_t i = topo_ports.size(); i-- > 0;) {
+        const CellPortKey &p = topological_order[i];
+        auto &pd = *topo_ports[i];
         for (auto &req : pd.required) {
-            if (pd.type == PORT_IN) {
-                // Input port: propagate delay back through net, subtracting route delay
-                NetInfo *net = port_info(p).net;
-                if (net != nullptr && net->driver.cell != nullptr)
-                    set_required_time(CellPortKey(net->driver), req.first,
-                                      req.second.value - DelayPair(pd.route_delay.maxDelay()), req.second.path_length,
-                                      p);
-            } else if (pd.type == PORT_OUT) {
-                // Output port : propagate delay back through cell, subtracting combinational delay
-                for (auto &fanin : pd.cell_arcs) {
-                    if (fanin.type != CellArc::COMBINATIONAL)
-                        continue;
-                    set_required_time(CellPortKey(p.cell, fanin.other_port), req.first,
-                                      req.second.value - DelayPair(fanin.value.maxDelay()), req.second.path_length + 1,
-                                      p);
+            for (int e = bwd_start[i]; e < bwd_start[i + 1]; e++) {
+                const FlatEdge &fe = bwd_edges[e];
+                auto &prev_pd = *topo_ports[fe.other];
+                if (fe.arc == nullptr) {
+                    // Input port: propagate delay back through net, subtracting route delay
+                    set_required_time(prev_pd, req.first, req.second.value - DelayPair(pd.route_delay.maxDelay()),
+                                      req.second.path_length, p);
+                } else {
+                    // Output port : propagate delay back through cell, subtracting combinational delay
+                    set_required_time(prev_pd, req.first, req.second.value - DelayPair(fe.arc->value.maxDelay()),
+                                      req.second.path_length + 1, p);
                 }
             }
         }
@@ -774,7 +820,7 @@ void TimingAnalyser::compute_slack()
     clock_delays.count(std::make_pair(IdString(), IdString()));
 
     for_each_index(topological_order.size(), [&](size_t i) {
-        auto &pd = ports.at(topological_order[i]);
+        auto &pd = *topo_ports[i];
 #ifdef NPNR_USE_TBB
         auto &worst = thread_worst.local();
 #else
@@ -828,7 +874,7 @@ void TimingAnalyser::compute_slack()
 void TimingAnalyser::compute_criticality()
 {
     for_each_index(topological_order.size(), [&](size_t i) {
-        auto &pd = ports.at(topological_order[i]);
+        auto &pd = *topo_ports[i];
         for (auto &pdp : pd.domain_pairs) {
             const auto &dp = domain_pairs.at(pdp.first);
             // Do not set criticality for asynchronous paths

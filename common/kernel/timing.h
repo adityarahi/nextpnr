@@ -207,6 +207,25 @@ struct TimingAnalyser
                 worst_hold_slack = std::numeric_limits<delay_t>::max();
     };
 
+    void set_arrival_time(PerPort &target, domain_id_t domain, DelayPair arrival, int path_length, CellPortKey prev);
+    void set_required_time(PerPort &target, domain_id_t domain, DelayPair required, int path_length, CellPortKey prev);
+
+    // Flat view of the timing graph, rebuilt by setup(). Entry i belongs to topological_order[i]. The walks use it
+    // instead of looking up ports, nets and cells by name. Edges of port i are fwd_edges[fwd_start[i] .. fwd_start[i+1])
+    // (ports it pushes arrival times to) and bwd_edges[bwd_start[i] .. bwd_start[i+1]) (ports it pushes required times
+    // to), in the same order the walks visited them before.
+    struct FlatEdge
+    {
+        int other;           // index into topo_ports
+        const CellArc *arc;  // combinational arc through the cell; nullptr for a routing edge
+    };
+    std::vector<PerPort *> topo_ports;
+    std::vector<int> fwd_start, bwd_start;
+    std::vector<FlatEdge> fwd_edges, bwd_edges;
+    // The object the pointers above were built for: a copied analyser must rebuild them.
+    const TimingAnalyser *flat_owner = nullptr;
+    void build_flat_graph();
+
     struct PerDomain
     {
         PerDomain(ClockDomainKey key) : key(key) {};
