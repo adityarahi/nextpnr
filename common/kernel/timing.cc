@@ -27,7 +27,30 @@
 #include <utility>
 #include "util.h"
 
+#ifdef NPNR_USE_TBB
+#include <tbb/blocked_range.h>
+#include <tbb/enumerable_thread_specific.h>
+#include <tbb/parallel_for.h>
+#endif
+
 NEXTPNR_NAMESPACE_BEGIN
+
+namespace {
+// Call func(i) for every i in [0, n). Runs in parallel when built with TBB, so func(i) must only write to data owned by
+// item i.
+template <typename Tfunc> void for_each_index(size_t n, const Tfunc &func)
+{
+#ifdef NPNR_USE_TBB
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, n, 1024), [&](const tbb::blocked_range<size_t> &r) {
+        for (size_t i = r.begin(); i != r.end(); ++i)
+            func(i);
+    });
+#else
+    for (size_t i = 0; i < n; i++)
+        func(i);
+#endif
+}
+} // namespace
 
 TimingAnalyser::TimingAnalyser(Context *ctx) : ctx(ctx)
 {
@@ -506,7 +529,8 @@ void TimingAnalyser::reset_times()
 {
     static const auto init_delay =
             DelayPair(std::numeric_limits<delay_t>::max(), std::numeric_limits<delay_t>::lowest());
-    for (auto &port : ports) {
+    for_each_index(topological_order.size(), [&](size_t i) {
+        auto &pd = ports.at(topological_order[i]);
         auto do_reset = [&](dict<domain_id_t, ArrivReqTime> &times) {
             for (auto &t : times) {
                 t.second.value = init_delay;
@@ -515,18 +539,18 @@ void TimingAnalyser::reset_times()
                 t.second.bwd_max = CellPortKey();
             }
         };
-        do_reset(port.second.arrival);
-        do_reset(port.second.required);
-        for (auto &dp : port.second.domain_pairs) {
+        do_reset(pd.arrival);
+        do_reset(pd.required);
+        for (auto &dp : pd.domain_pairs) {
             dp.second.setup_slack = std::numeric_limits<delay_t>::max();
             dp.second.hold_slack = std::numeric_limits<delay_t>::max();
             dp.second.max_path_length = 0;
             dp.second.criticality = 0;
         }
-        port.second.worst_crit = 0;
-        port.second.worst_setup_slack = std::numeric_limits<delay_t>::max();
-        port.second.worst_hold_slack = std::numeric_limits<delay_t>::max();
-    }
+        pd.worst_crit = 0;
+        pd.worst_setup_slack = std::numeric_limits<delay_t>::max();
+        pd.worst_hold_slack = std::numeric_limits<delay_t>::max();
+    });
 }
 
 void TimingAnalyser::set_arrival_time(CellPortKey target, domain_id_t domain, DelayPair arrival, int path_length,
@@ -737,10 +761,28 @@ void TimingAnalyser::compute_slack()
         dp.worst_setup_slack = std::numeric_limits<delay_t>::max();
         dp.worst_hold_slack = std::numeric_limits<delay_t>::max();
     }
-    for (auto p : topological_order) {
-        auto &pd = ports.at(p);
+    // Worst (setup, hold) slack per domain pair. Each thread fills in its own copy; they are merged at the end.
+    typedef std::vector<std::pair<delay_t, delay_t>> WorstSlacks;
+    const WorstSlacks init_worst(domain_pairs.size(), std::make_pair(std::numeric_limits<delay_t>::max(),
+                                                                     std::numeric_limits<delay_t>::max()));
+#ifdef NPNR_USE_TBB
+    tbb::enumerable_thread_specific<WorstSlacks> thread_worst(init_worst);
+#else
+    WorstSlacks serial_worst(init_worst);
+#endif
+    // A dict lookup may rehash if entries were added since the last one, so do that before going parallel
+    clock_delays.count(std::make_pair(IdString(), IdString()));
+
+    for_each_index(topological_order.size(), [&](size_t i) {
+        auto &pd = ports.at(topological_order[i]);
+#ifdef NPNR_USE_TBB
+        auto &worst = thread_worst.local();
+#else
+        auto &worst = serial_worst;
+#endif
         for (auto &pdp : pd.domain_pairs) {
-            auto &dp = domain_pairs.at(pdp.first);
+            const auto &dp = domain_pairs.at(pdp.first);
+            auto &dp_worst = worst.at(pdp.first);
 
             // Get clock names
             const auto &launch_clock = domains.at(dp.key.launch).key.clock;
@@ -761,21 +803,34 @@ void TimingAnalyser::compute_slack()
             pdp.second.max_path_length = arr.path_length + req.path_length;
             if (dp.key.launch == dp.key.capture)
                 pd.worst_setup_slack = std::min(pd.worst_setup_slack, dp.period.minDelay() + pdp.second.setup_slack);
-            dp.worst_setup_slack = std::min(dp.worst_setup_slack, pdp.second.setup_slack);
+            dp_worst.first = std::min(dp_worst.first, pdp.second.setup_slack);
             if (!setup_only) {
                 pd.worst_hold_slack = std::min(pd.worst_hold_slack, pdp.second.hold_slack);
-                dp.worst_hold_slack = std::min(dp.worst_hold_slack, pdp.second.hold_slack);
+                dp_worst.second = std::min(dp_worst.second, pdp.second.hold_slack);
             }
         }
-    }
+    });
+
+    auto merge_worst = [&](const WorstSlacks &worst) {
+        for (size_t i = 0; i < domain_pairs.size(); i++) {
+            auto &dp = domain_pairs.at(i);
+            dp.worst_setup_slack = std::min(dp.worst_setup_slack, worst.at(i).first);
+            dp.worst_hold_slack = std::min(dp.worst_hold_slack, worst.at(i).second);
+        }
+    };
+#ifdef NPNR_USE_TBB
+    thread_worst.combine_each(merge_worst);
+#else
+    merge_worst(serial_worst);
+#endif
 }
 
 void TimingAnalyser::compute_criticality()
 {
-    for (auto p : topological_order) {
-        auto &pd = ports.at(p);
+    for_each_index(topological_order.size(), [&](size_t i) {
+        auto &pd = ports.at(topological_order[i]);
         for (auto &pdp : pd.domain_pairs) {
-            auto &dp = domain_pairs.at(pdp.first);
+            const auto &dp = domain_pairs.at(pdp.first);
             // Do not set criticality for asynchronous paths
             if (domains.at(dp.key.launch).key.is_async() || domains.at(dp.key.capture).key.is_async())
                 continue;
@@ -787,7 +842,7 @@ void TimingAnalyser::compute_criticality()
             pdp.second.criticality = crit;
             pd.worst_crit = std::max(pd.worst_crit, crit);
         }
-    }
+    });
 }
 
 void TimingAnalyser::build_detailed_net_timing_report()

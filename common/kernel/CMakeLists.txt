@@ -67,6 +67,11 @@ target_link_libraries(nextpnr_kernel INTERFACE
     json11
 )
 
+if (USE_TBB)
+    target_compile_definitions(nextpnr_kernel INTERFACE NPNR_USE_TBB)
+    target_link_libraries(nextpnr_kernel INTERFACE TBB::tbb)
+endif()
+
 if (BUILD_PYTHON)
     target_include_directories(nextpnr_kernel INTERFACE
         ${Python3_INCLUDE_DIRS}
