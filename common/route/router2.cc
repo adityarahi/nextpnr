@@ -588,19 +588,43 @@ struct Router2
         }
     }
 
+    // Used by find_all_reserved_wires: while a net is being evaluated, the free (not reserved) wires its searches found a
+    // way through, each listed once. These are the only wires whose reservation by another net could change the outcome:
+    // a free wire found to be a dead end is still a dead end once reserved by another net.
+    // rsv_stamp[wire] == rsv_eval marks a wire already listed for the current evaluation.
+    std::vector<int> *rsv_free_reads = nullptr;
+    std::vector<int> rsv_stamp;
+    int rsv_eval = 0;
+
+    void note_free_wire_read(int wire_idx)
+    {
+        if (rsv_free_reads != nullptr && rsv_stamp[wire_idx] != rsv_eval) {
+            rsv_stamp[wire_idx] = rsv_eval;
+            rsv_free_reads->push_back(wire_idx);
+        }
+    }
+
     // Returns true if a wire contains no sink port
     bool is_wire_unusable(WireId wire, const NetInfo *net, const pool<WireId> &sink_wires, int iter_count = 0)
     {
         if (iter_count > 7)
             return false; // heuristic to assume we've hit general routing
-        if (wire_data(wire).reserved_net != -1 && wire_data(wire).reserved_net != net->udata)
+        int wire_idx = wire_index(wire);
+        int reserved_net = flat_wires[wire_idx].reserved_net;
+        if (reserved_net != -1 && reserved_net != net->udata)
             return true; // reserved for another net
-        if (sink_wires.count(wire))
+        if (sink_wires.count(wire)) {
+            if (reserved_net == -1)
+                note_free_wire_read(wire_idx);
             return false;
+        }
         for (auto p : ctx->getPipsDownhill(wire))
             if (ctx->checkPipAvail(p)) {
-                if (!is_wire_unusable(ctx->getPipDstWire(p), net, sink_wires, iter_count + 1))
+                if (!is_wire_unusable(ctx->getPipDstWire(p), net, sink_wires, iter_count + 1)) {
+                    if (reserved_net == -1)
+                        note_free_wire_read(wire_idx);
                     return false;
+                }
             }
         return true;
     }
@@ -617,18 +641,26 @@ struct Router2
         // and LUT
         if (iter_count > 7)
             return false; // heuristic to assume we've hit general routing
-        if (wire_data(wire).reserved_net == PerWireData::RESERVED_UNAVAILABLE)
+        int wire_idx = wire_index(wire);
+        int reserved_net = flat_wires[wire_idx].reserved_net;
+        if (reserved_net == PerWireData::RESERVED_UNAVAILABLE)
             return true;
-        if (wire_data(wire).reserved_net != -1 && wire_data(wire).reserved_net != net->udata)
+        if (reserved_net != -1 && reserved_net != net->udata)
             return true; // reserved for another net
         for (auto bp : ctx->getWireBelPins(wire))
             if ((net->driver.cell == nullptr || bp.bel == net->driver.cell->bel) &&
-                ctx->getBelPinType(bp.bel, bp.pin) != PORT_IN)
+                ctx->getBelPinType(bp.bel, bp.pin) != PORT_IN) {
+                if (reserved_net == -1)
+                    note_free_wire_read(wire_idx);
                 return false;
+            }
         for (auto p : ctx->getPipsUphill(wire))
             if (ctx->checkPipAvail(p)) {
-                if (!is_wire_undriveable(ctx->getPipSrcWire(p), net, iter_count + 1))
+                if (!is_wire_undriveable(ctx->getPipSrcWire(p), net, iter_count + 1)) {
+                    if (reserved_net == -1)
+                        note_free_wire_read(wire_idx);
                     return false;
+                }
             }
         return true;
     }
@@ -732,11 +764,33 @@ struct Router2
 
     void find_all_reserved_wires()
     {
-        // Run iteratively, as reserving wires for one net might limit choices for another
+        // Run iteratively, as reserving wires for one net might limit choices for another.
+        // After the first pass, a net is only evaluated again if a free wire its last evaluation found a way through
+        // (see rsv_free_reads) has since been reserved by another net. Otherwise every search returns the same answer as
+        // before, so the net reserves the same wires and changes nothing: a reservation never changes once made, wires
+        // reserved for the net itself lead to the same decisions as free ones, and a dead end stays a dead end when
+        // another net reserves it. (The wires on the net's own reserved path are reserved for the net itself.)
+        std::vector<std::vector<int>> free_reads(nets_by_udata.size());
+        rsv_stamp.assign(flat_wires.size(), 0);
+        rsv_eval = 0;
+        bool first_pass = true;
         bool did_something = false;
         do {
             did_something = false;
             for (auto net : nets_by_udata) {
+                auto &reads = free_reads.at(net->udata);
+                if (!first_pass) {
+                    bool affected = false;
+                    for (int wire_idx : reads) {
+                        int reserved_net = flat_wires[wire_idx].reserved_net;
+                        if (reserved_net != -1 && reserved_net != net->udata) {
+                            affected = true;
+                            break;
+                        }
+                    }
+                    if (!affected)
+                        continue;
+                }
                 auto &nd = nets.at(net->udata);
                 WireId src = ctx->getNetinfoSourceWire(net);
                 if (src == WireId())
@@ -753,11 +807,17 @@ struct Router2
                 }
                 if (all_pre_routed)
                     continue;
+                reads.clear();
+                rsv_eval++;
+                rsv_free_reads = &reads;
                 did_something |= reserve_driver_wires_for_arc(net, sink_wires);
                 for (auto usr : net->users.enumerate())
                     did_something |= reserve_sink_wires_for_arc(net, usr.index);
+                rsv_free_reads = nullptr;
             }
+            first_pass = false;
         } while (did_something);
+        rsv_stamp = std::vector<int>();
     }
 
     void reset_wires(ThreadContext &t)
